@@ -1,6 +1,11 @@
 package no.iktdev.networking.download
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import no.iktdev.networking.models.DownloadListener
 import no.iktdev.networking.models.DownloadState
 import okhttp3.mockwebserver.MockResponse
@@ -16,6 +21,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class DownloadClientContractTest {
     @get:Rule
@@ -145,6 +152,76 @@ class DownloadClientContractTest {
     }
 
     @Test
+    fun configuredCallerScopeCancellationCancelsTheDownload() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "1024"))
+        server.enqueue(
+            MockResponse()
+                .setBody("x".repeat(1024))
+                .throttleBody(1, 100, TimeUnit.MILLISECONDS)
+        )
+
+        val listener = RecordingListener()
+        val client = DownloadClient(listener)
+        val parentJob = Job()
+        val callerScope = CoroutineScope(parentJob + Dispatchers.Default)
+        val target = File(temporaryFolder.root, "canceled.bin")
+        try {
+            val downloadJob = client.usingCoroutine(callerScope)
+                .usingUrl(server.url("/file").toString())
+                .usingOutputFile(target)
+                .start()
+
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)) // HEAD
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS)) // GET
+            assertTrue(listener.firstProgress.await(5, TimeUnit.SECONDS))
+            parentJob.cancel()
+            withTimeout(5_000) { downloadJob.join() }
+
+            assertTrue(downloadJob.isCancelled)
+            assertEquals(DownloadState.Canceled, client.state)
+            assertEquals(File(temporaryFolder.root, "canceled.bin.part"), listener.canceledPartFile)
+        } finally {
+            parentJob.cancel()
+            client.close()
+        }
+    }
+
+    @Test
+    fun usingCallerScopeDoesNotMakeCloseCancelCallerScope() {
+        val callerJob = Job()
+        val callerScope = CoroutineScope(callerJob + Dispatchers.Default)
+        val client = DownloadClient(RecordingListener()).usingCoroutine(callerScope)
+
+        client.close()
+
+        assertTrue(callerJob.isActive)
+        callerJob.cancel()
+    }
+
+    @Test
+    fun scopeCanceledBeforeStartLeavesClientCanceledRatherThanRunning() {
+        val listener = RecordingListener()
+        val client = DownloadClient(listener)
+        val callerJob = Job().apply { cancel() }
+        val target = File(temporaryFolder.root, "never-started.bin")
+
+        try {
+            val job = client.usingCoroutine(CoroutineScope(callerJob + Dispatchers.Default))
+                .usingUrl(server.url("/file").toString())
+                .usingOutputFile(target)
+                .start()
+
+            assertTrue(job.isCancelled)
+            assertEquals(DownloadState.Canceled, client.state)
+            assertNull(listener.startedFile)
+            assertEquals(File(temporaryFolder.root, "never-started.bin.part"), listener.canceledPartFile)
+            assertEquals(0, server.requestCount)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun fluentConfigurationKeepsDownloadClientType() {
         val client = DownloadClient(RecordingListener())
         val configured: DownloadClient = client
@@ -160,10 +237,17 @@ class DownloadClientContractTest {
     }
 
     private class RecordingListener : DownloadListener {
+        var startedFile: File? = null
         var completedFile: File? = null
+        var canceledPartFile: File? = null
         var remoteInfo: no.iktdev.networking.download.core.RemoteFileInformationData? = null
         var failure: Throwable? = null
+        val firstProgress = CountDownLatch(1)
         val progress = mutableListOf<Triple<Long, Long, Int?>>()
+
+        override fun onStarted(targetFile: File) {
+            startedFile = targetFile
+        }
 
         override fun onRemoteFileInfo(remoteFileInformation: no.iktdev.networking.download.core.RemoteFileInformationData?) {
             remoteInfo = remoteFileInformation
@@ -171,10 +255,15 @@ class DownloadClientContractTest {
 
         override fun onProgress(downloadedBytes: Long, totalBytes: Long, percent: Int?) {
             progress += Triple(downloadedBytes, totalBytes, percent)
+            firstProgress.countDown()
         }
 
         override fun onCompleted(targetFile: File) {
             completedFile = targetFile
+        }
+
+        override fun onCanceled(partFile: File) {
+            canceledPartFile = partFile
         }
 
         override fun onFailed(targetFile: File, error: Throwable) {

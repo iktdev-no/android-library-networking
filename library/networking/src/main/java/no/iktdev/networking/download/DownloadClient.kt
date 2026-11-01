@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -26,7 +27,10 @@ class DownloadClient(
 ) : DefaultClient() {
 
     private val lock = Any()
-    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val defaultDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var downloadScope: CoroutineScope = defaultDownloadScope
 
     @Volatile
     var state: DownloadState = DownloadState.NotStarted
@@ -74,15 +78,22 @@ class DownloadClient(
         this@DownloadClient.outputFile = file
     }
 
+    /** Uses [scope] as the parent scope for downloads started by this client. */
+    fun usingCoroutine(scope: CoroutineScope): DownloadClient = apply {
+        downloadScope = scope
+    }
+
     /**
      * Starts a download using the configured URL and output file.
      *
      * An existing target is replaced only after the download succeeds.
      * An interrupted download is retained in targetFile.part for resuming.
      */
+    @OptIn(InternalCoroutinesApi::class)
     fun start(): Job {
         getUrl() ?: error("URL cannot be null")
         val outFile: File = outputFile ?: error("Output file cannot be null")
+        val scope = downloadScope
 
         val job = synchronized(lock) {
             check(downloadJob?.isActive != true) {
@@ -93,7 +104,7 @@ class DownloadClient(
             pauseSignal = null
             setStateLocked(DownloadState.Running)
 
-            downloadScope.launch(start = CoroutineStart.LAZY) {
+            scope.launch(start = CoroutineStart.LAZY) {
                 val partFile = outFile.partFile()
 
                 try {
@@ -162,6 +173,30 @@ class DownloadClient(
             }
         }
 
+        job.invokeOnCompletion(onCancelling = true) { cause ->
+            if (cause is CancellationException) {
+                activeConnection?.disconnect()
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                val canceledBeforeBodyStarted = synchronized(lock) {
+                    if (downloadJob === job) {
+                        downloadJob = null
+                        pauseSignal?.complete(Unit)
+                        pauseSignal = null
+                        setStateLocked(DownloadState.Canceled)
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                if (canceledBeforeBodyStarted) {
+                    listener.onCanceled(outFile.partFile())
+                }
+            }
+        }
         job.start()
         return job
     }
@@ -200,13 +235,12 @@ class DownloadClient(
         job?.cancel(CancellationException("Download canceled"))
     }
 
-    /**
-     * Cancels this client's active download and its internal scope.
-     * Call when the DownloadClient will no longer be used.
-     */
+    /** Cancels the active download and shuts down the default scope when the client owns it. */
     fun close() {
         cancel()
-        downloadScope.cancel()
+        if (downloadScope === defaultDownloadScope) {
+            defaultDownloadScope.cancel()
+        }
     }
 
     private suspend fun downloadToPartFile(
