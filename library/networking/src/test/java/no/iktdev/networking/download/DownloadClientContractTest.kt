@@ -9,6 +9,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -46,7 +47,12 @@ class DownloadClientContractTest {
         val client = DownloadClient(listener)
         val target = File(temporaryFolder.root, "nested/hello.txt")
         try {
-            client.start(server.url("/hello.txt").toString(), target).join()
+            client.usingUrl(server.url("/").toString())
+                .withPaths("hello.txt")
+                .withQueryParams("version" to 2)
+                .usingOutputFile(target)
+                .start()
+                .join()
 
             assertEquals("hello!", target.readText())
             assertEquals(DownloadState.Completed, client.state)
@@ -54,6 +60,8 @@ class DownloadClientContractTest {
             assertEquals("hello.txt", listener.remoteInfo?.fileName)
             assertEquals(6L, listener.remoteInfo?.fileSize)
             assertTrue(listener.progress.any { it.first == 6L && it.third == 100 })
+            assertEquals("/hello.txt?version=2", server.takeRequest().path)
+            assertEquals("/hello.txt?version=2", server.takeRequest().path)
         } finally {
             client.close()
         }
@@ -77,7 +85,10 @@ class DownloadClientContractTest {
         val target = File(temporaryFolder.root, "hello.txt").apply { writeText("previous") }
         File(temporaryFolder.root, "hello.txt.part").writeText("hel")
         try {
-            client.start(server.url("/hello.txt").toString(), target).join()
+            client.usingUrl(server.url("/hello.txt").toString())
+                .usingOutputFile(target)
+                .start()
+                .join()
 
             assertEquals("hello!", target.readText())
             assertTrue(!File(temporaryFolder.root, "hello.txt.part").exists())
@@ -102,7 +113,10 @@ class DownloadClientContractTest {
         val client = DownloadClient(listener)
         val target = File(temporaryFolder.root, "existing.bin").apply { writeText("old") }
         try {
-            client.start(server.url("/file").toString(), target).join()
+            client.usingUrl(server.url("/file").toString())
+                .usingOutputFile(target)
+                .start()
+                .join()
 
             assertEquals("old", target.readText())
             assertEquals(DownloadState.Failed, client.state)
@@ -111,6 +125,38 @@ class DownloadClientContractTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test
+    fun startRequiresAnOutputFile() {
+        val client = DownloadClient(RecordingListener())
+            .usingUrl(server.url("/file").toString())
+
+        try {
+            val error = assertThrows(IllegalStateException::class.java) {
+                client.start()
+            }
+
+            assertEquals("Output file cannot be null", error.message)
+            assertEquals(0, server.requestCount)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun fluentConfigurationKeepsDownloadClientType() {
+        val client = DownloadClient(RecordingListener())
+        val configured: DownloadClient = client
+            .usingUrl(server.url("/").toString())
+            .withPaths("file")
+            .withQueryParams("download" to true)
+            .withAnyTrust()
+            .withDefaultTrust()
+            .usingOutputFile(File(temporaryFolder.root, "file"))
+
+        assertEquals("/file?download=true", configured.getUrl()?.file)
+        client.close()
     }
 
     private class RecordingListener : DownloadListener {

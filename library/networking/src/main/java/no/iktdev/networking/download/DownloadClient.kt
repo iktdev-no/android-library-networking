@@ -41,6 +41,8 @@ class DownloadClient(
 
     private val bufferSize = 64 * 1024
 
+    private var outputFile: File? = null
+
     // Keep fluent calls typed as DownloadClient, including the security configuration.
     override fun usingUrl(url: String): DownloadClient =
         apply { super.usingUrl(url) }
@@ -68,14 +70,19 @@ class DownloadClient(
     ): DownloadClient =
         apply { super.withQueryParams(*params) }
 
+    fun usingOutputFile(file: File) = apply {
+        this@DownloadClient.outputFile = file
+    }
+
     /**
-     * Starts a download to targetFile.
+     * Starts a download using the configured URL and output file.
      *
      * An existing target is replaced only after the download succeeds.
      * An interrupted download is retained in targetFile.part for resuming.
      */
-    suspend fun start(url: String, targetFile: File): Job {
-        require(url.isNotBlank()) { "URL cannot be blank" }
+    fun start(): Job {
+        getUrl() ?: error("URL cannot be null")
+        val outFile: File = outputFile ?: error("Output file cannot be null")
 
         val job = synchronized(lock) {
             check(downloadJob?.isActive != true) {
@@ -87,24 +94,24 @@ class DownloadClient(
             setStateLocked(DownloadState.Running)
 
             downloadScope.launch(start = CoroutineStart.LAZY) {
-                val partFile = targetFile.partFile()
+                val partFile = outFile.partFile()
 
                 try {
                     withContext(Dispatchers.IO) {
-                        targetFile.parentFile?.let {
+                        outFile.parentFile?.let {
                             if (!it.exists() && !it.mkdirs()) {
                                 throw IOException("Could not create directory: $it")
                             }
                         }
 
-                        listener.onStarted(targetFile)
+                        listener.onStarted(outFile)
 
                         // Metadata is best-effort; the actual GET determines the
                         // response status and the authoritative range information.
                         val remoteInfo = try {
                             currentCoroutineContext().ensureActive()
                             RemoteFileInformation()
-                                .getRemoteFileInformationData(this@DownloadClient.usingUrl(url))
+                                .getRemoteFileInformationData(this@DownloadClient)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -113,32 +120,32 @@ class DownloadClient(
 
                         listener.onRemoteFileInfo(remoteInfo)
 
-                        downloadToPartFile(url, partFile, remoteInfo?.fileSize)
+                        downloadToPartFile(partFile, remoteInfo?.fileSize)
 
                         currentCoroutineContext().ensureActive()
                         checkNotCanceled()
 
                         // Rename only after the part file has completed successfully.
-                        if (targetFile.exists() && !targetFile.delete()) {
-                            throw IOException("Could not replace target file: $targetFile")
+                        if (outFile.exists() && !outFile.delete()) {
+                            throw IOException("Could not replace target file: $outFile")
                         }
 
-                        if (!partFile.renameTo(targetFile)) {
+                        if (!partFile.renameTo(outFile)) {
                             throw IOException(
-                                "Could not rename ${partFile.absolutePath} to ${targetFile.absolutePath}"
+                                "Could not rename ${partFile.absolutePath} to ${outFile.absolutePath}"
                             )
                         }
                     }
 
                     setState(DownloadState.Completed)
-                    listener.onCompleted(targetFile)
+                    listener.onCompleted(outFile)
                 } catch (e: CancellationException) {
                     setState(DownloadState.Canceled)
                     listener.onCanceled(partFile)
                     throw e
                 } catch (e: Exception) {
                     setState(DownloadState.Failed)
-                    listener.onFailed(targetFile, e)
+                    listener.onFailed(outFile, e)
                     throw e
                 } finally {
                     activeConnection?.disconnect()
@@ -203,7 +210,6 @@ class DownloadClient(
     }
 
     private suspend fun downloadToPartFile(
-        url: String,
         partFile: File,
         expectedTotalBytes: Long?
     ) {
@@ -220,9 +226,9 @@ class DownloadClient(
             emptyMap()
         }
 
-        // This calls DefaultClient.openStream(), which calls BasicClient.asConnection().
+        // openStream uses the URL, paths and query parameters already configured on this client.
         // TLS trust, public-key pinning, bearer auth and timeouts are therefore inherited.
-        val connection = usingUrl(url).openStream(headers)
+        val connection = openStream(headers)
         activeConnection = connection
 
         try {

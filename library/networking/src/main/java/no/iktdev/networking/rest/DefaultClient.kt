@@ -202,7 +202,7 @@ open class DefaultClient(): BasicClient() {
             throw e
         } catch (e: Exception) {
             exceptionHandler?.invoke(e)
-            val requestUrl = runCatching { getUrl()?.toString() }.getOrNull() ?: "Not set"
+            val requestUrl = runCatching { getUrl().toString() }.getOrNull() ?: "Not set"
             throw HttpConnectionException(
                 message = "Unexpected networking client failure: ${e.message}",
                 request = requestUrl,

@@ -87,7 +87,7 @@ abstract class BasicClient {
      * @throws MalformedURLException if the configured URL cannot be parsed.
      */
     @Throws(IllegalArgumentException::class, MalformedURLException::class)
-    fun getUrl(): URL? {
+    fun getUrl(): URL {
         val baseUrl = url ?: throw IllegalArgumentException("Base URL must be provided")
         val pathUrl = UrlBuilder(baseUrl).with(paths).asURL()
         return if (queryParams.isEmpty()) pathUrl else URL("${pathUrl}?${queryParams.joinToString("&")}")
