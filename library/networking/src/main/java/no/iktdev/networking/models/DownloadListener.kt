@@ -1,6 +1,7 @@
 package no.iktdev.networking.models
 
 import no.iktdev.networking.download.core.RemoteFileInformationData
+import no.iktdev.networking.download.DownloadStatus
 import java.io.File
 
 /**
@@ -14,5 +15,5 @@ interface DownloadListener {
     fun onCompleted(targetFile: File) {}
     fun onCanceled(partFile: File) {}
     fun onFailed(targetFile: File, error: Throwable) {}
-    fun onStateChanged(state: DownloadState) {}
+    fun onStatusChanged(status: DownloadStatus) {}
 }

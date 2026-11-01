@@ -13,9 +13,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import no.iktdev.networking.download.core.RemoteFileInformation
 import no.iktdev.networking.models.DownloadListener
-import no.iktdev.networking.models.DownloadState
 import no.iktdev.networking.rest.DefaultClient
 import java.io.File
 import java.io.FileOutputStream
@@ -23,23 +23,18 @@ import java.io.IOException
 import java.net.HttpURLConnection
 
 class DownloadClient(
-    private val listener: DownloadListener
+    private val listener: DownloadListener? = null
 ) : DefaultClient() {
 
     private val lock = Any()
-    private val defaultDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
-    private var downloadScope: CoroutineScope = defaultDownloadScope
-
-    @Volatile
-    var state: DownloadState = DownloadState.NotStarted
-        private set
+    private var downloadScope: CoroutineScope? = null
 
     @Volatile
     private var activeConnection: HttpURLConnection? = null
 
-    private var downloadJob: Job? = null
+    private var activeHandle: DownloadHandle? = null
     private var pauseSignal: CompletableDeferred<Unit>? = null
     private var cancelRequested = false
 
@@ -90,21 +85,22 @@ class DownloadClient(
      * An interrupted download is retained in targetFile.part for resuming.
      */
     @OptIn(InternalCoroutinesApi::class)
-    fun start(): Job {
+    fun start(): DownloadHandle {
         getUrl() ?: error("URL cannot be null")
         val outFile: File = outputFile ?: error("Output file cannot be null")
-        val scope = downloadScope
-
-        val job = synchronized(lock) {
-            check(downloadJob?.isActive != true) {
+        val configuredScope = downloadScope
+        val (handle, bodyStarted, scope) = synchronized(lock) {
+            check(activeHandle?.job?.isActive != true) {
                 "A download is already active on this client"
             }
 
             cancelRequested = false
             pauseSignal = null
-            setStateLocked(DownloadState.Running)
-
-            scope.launch(start = CoroutineStart.LAZY) {
+            val scope = configuredScope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val bodyStarted = AtomicBoolean(false)
+            lateinit var handle: DownloadHandle
+            val job = scope.launch(start = CoroutineStart.LAZY) {
+                bodyStarted.set(true)
                 val partFile = outFile.partFile()
 
                 try {
@@ -115,7 +111,8 @@ class DownloadClient(
                             }
                         }
 
-                        listener.onStarted(outFile)
+                        listener?.onStarted(outFile)
+                        publishStatusUnlessPaused(DownloadStatus.Connecting)
 
                         // Metadata is best-effort; the actual GET determines the
                         // response status and the authoritative range information.
@@ -129,7 +126,7 @@ class DownloadClient(
                             null
                         }
 
-                        listener.onRemoteFileInfo(remoteInfo)
+                        listener?.onRemoteFileInfo(remoteInfo)
 
                         downloadToPartFile(partFile, remoteInfo?.fileSize)
 
@@ -148,15 +145,18 @@ class DownloadClient(
                         }
                     }
 
-                    setState(DownloadState.Completed)
-                    listener.onCompleted(outFile)
+                    publishStatus(DownloadStatus.Completed(outFile))
+                    handle.complete(outFile)
+                    listener?.onCompleted(outFile)
                 } catch (e: CancellationException) {
-                    setState(DownloadState.Canceled)
-                    listener.onCanceled(partFile)
+                    publishStatus(DownloadStatus.Canceled(partFile))
+                    handle.completeCanceled(e)
+                    listener?.onCanceled(partFile)
                     throw e
                 } catch (e: Exception) {
-                    setState(DownloadState.Failed)
-                    listener.onFailed(outFile, e)
+                    publishStatus(DownloadStatus.Failed(e))
+                    handle.fail(e)
+                    listener?.onFailed(outFile, e)
                     throw e
                 } finally {
                     activeConnection?.disconnect()
@@ -165,13 +165,19 @@ class DownloadClient(
                     synchronized(lock) {
                         pauseSignal?.complete(Unit)
                         pauseSignal = null
-                        downloadJob = null
+                        activeHandle = null
+                    }
+
+                    if (configuredScope == null) {
+                        scope.cancel()
                     }
                 }
-            }.also {
-                downloadJob = it
             }
+            handle = DownloadHandle(job)
+            activeHandle = handle
+            Triple(handle, bodyStarted, scope)
         }
+        val job = handle.job
 
         job.invokeOnCompletion(onCancelling = true) { cause ->
             if (cause is CancellationException) {
@@ -179,46 +185,56 @@ class DownloadClient(
             }
         }
         job.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
-                val canceledBeforeBodyStarted = synchronized(lock) {
-                    if (downloadJob === job) {
-                        downloadJob = null
-                        pauseSignal?.complete(Unit)
-                        pauseSignal = null
-                        setStateLocked(DownloadState.Canceled)
-                        true
-                    } else {
-                        false
+            try {
+                if (cause is CancellationException) {
+                    val canceledBeforeBodyStarted = synchronized(lock) {
+                        if (!bodyStarted.get() && activeHandle === handle) {
+                            pauseSignal?.complete(Unit)
+                            pauseSignal = null
+                            publishStatusLocked(DownloadStatus.Canceled(outFile.partFile()))
+                            handle.completeCanceled(CancellationException("Download canceled"))
+                            true
+                        } else {
+                            false
+                        }
+                    }
+
+                    if (canceledBeforeBodyStarted) {
+                        listener?.onCanceled(outFile.partFile())
                     }
                 }
-
-                if (canceledBeforeBodyStarted) {
-                    listener.onCanceled(outFile.partFile())
+            } finally {
+                if (configuredScope == null) {
+                    // The per-download scope is only needed while its job runs.
+                    scope.cancel()
                 }
             }
         }
         job.start()
-        return job
+        return handle
     }
 
     fun pause() {
         synchronized(lock) {
-            if (state != DownloadState.Running || downloadJob?.isActive != true) {
+            val currentStatus = activeHandle?.status?.value
+            if ((currentStatus != DownloadStatus.Preparing &&
+                    currentStatus !is DownloadStatus.Connecting &&
+                    currentStatus !is DownloadStatus.Transferring) || activeHandle?.job?.isActive != true) {
                 return
             }
 
             pauseSignal = CompletableDeferred()
-            setStateLocked(DownloadState.Paused)
+            publishStatusLocked(DownloadStatus.Paused)
         }
     }
 
     fun resume() {
         synchronized(lock) {
-            if (state != DownloadState.Paused) return
+            if (activeHandle?.status?.value != DownloadStatus.Paused) return
 
             pauseSignal?.complete(Unit)
             pauseSignal = null
-            setStateLocked(DownloadState.Running)
+            publishStatusLocked(DownloadStatus.Connecting)
         }
     }
 
@@ -227,7 +243,7 @@ class DownloadClient(
             cancelRequested = true
             pauseSignal?.complete(Unit)
             pauseSignal = null
-            downloadJob
+            activeHandle?.job
         }
 
         // Disconnecting helps unblock a pending network read.
@@ -235,12 +251,9 @@ class DownloadClient(
         job?.cancel(CancellationException("Download canceled"))
     }
 
-    /** Cancels the active download and shuts down the default scope when the client owns it. */
+    /** Cancels the active download, if any. Completed downloads clean up their own scope. */
     fun close() {
         cancel()
-        if (downloadScope === defaultDownloadScope) {
-            defaultDownloadScope.cancel()
-        }
     }
 
     private suspend fun downloadToPartFile(
@@ -328,6 +341,7 @@ class DownloadClient(
 
             var downloadedBytes = if (append) existingBytes else 0L
             val buffer = ByteArray(bufferSize)
+            publishStatusUnlessPaused(DownloadStatus.Transferring(downloadedBytes, totalBytes))
 
             connection.inputStream.use { input ->
                 FileOutputStream(partFile, append).use { output ->
@@ -351,7 +365,8 @@ class DownloadClient(
                                     .coerceIn(0, 100)
                             }
 
-                        listener.onProgress(
+                        publishStatusUnlessPaused(DownloadStatus.Transferring(downloadedBytes, totalBytes))
+                        listener?.onProgress(
                             downloadedBytes,
                             totalBytes ?: -1L,
                             percent
@@ -378,7 +393,7 @@ class DownloadClient(
     private suspend fun awaitIfPaused() {
         while (true) {
             val signal = synchronized(lock) {
-                if (state == DownloadState.Paused) pauseSignal else null
+                if (activeHandle?.status?.value == DownloadStatus.Paused) pauseSignal else null
             } ?: return
 
             signal.await()
@@ -393,15 +408,21 @@ class DownloadClient(
         }
     }
 
-    private fun setState(newState: DownloadState) {
+    private fun publishStatus(status: DownloadStatus) {
+        synchronized(lock) { publishStatusLocked(status) }
+    }
+
+    private fun publishStatusUnlessPaused(status: DownloadStatus) {
         synchronized(lock) {
-            setStateLocked(newState)
+            if (activeHandle?.status?.value != DownloadStatus.Paused) {
+                publishStatusLocked(status)
+            }
         }
     }
 
-    private fun setStateLocked(newState: DownloadState) {
-        state = newState
-        listener.onStateChanged(newState)
+    private fun publishStatusLocked(status: DownloadStatus) {
+        activeHandle?.publish(status)
+        listener?.onStatusChanged(status)
     }
 
     /**

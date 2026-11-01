@@ -7,7 +7,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import no.iktdev.networking.models.DownloadListener
-import no.iktdev.networking.models.DownloadState
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -58,11 +57,15 @@ class DownloadClientContractTest {
                 .withPaths("hello.txt")
                 .withQueryParams("version" to 2)
                 .usingOutputFile(target)
-                .start()
+                .start().also { handle ->
+                    assertEquals(target, handle.await())
+                    assertEquals(DownloadStatus.Completed(target), handle.status.value)
+                }
                 .join()
 
             assertEquals("hello!", target.readText())
-            assertEquals(DownloadState.Completed, client.state)
+            assertEquals(DownloadStatus.Completed(target), listener.status)
+            assertTrue(listener.statusUpdates.contains(DownloadStatus.Transferring(0L, 6L)))
             assertEquals(target, listener.completedFile)
             assertEquals("hello.txt", listener.remoteInfo?.fileName)
             assertEquals(6L, listener.remoteInfo?.fileSize)
@@ -72,6 +75,51 @@ class DownloadClientContractTest {
         } finally {
             client.close()
         }
+    }
+
+    @Test
+    fun listenerIsOptionalAndHandlePublishesTransferProgress() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "1024"))
+        server.enqueue(
+            MockResponse().setBody("x".repeat(1024))
+                .throttleBody(128, 10, TimeUnit.MILLISECONDS)
+        )
+        val target = File(temporaryFolder.root, "without-listener.bin")
+        val client = DownloadClient()
+        try {
+            val handle = client.usingUrl(server.url("/file").toString())
+                .usingOutputFile(target)
+                .start()
+
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            withTimeout(5_000) {
+                while (handle.status.value !is DownloadStatus.Transferring) {
+                    kotlinx.coroutines.yield()
+                }
+            }
+            assertTrue(handle.status.value is DownloadStatus.Transferring)
+            assertEquals(target, handle.await())
+            assertEquals(DownloadStatus.Completed(target), handle.status.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun completedDownloadDoesNotRequireClosingClient() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Length", "5"))
+        server.enqueue(MockResponse().setBody("hello"))
+        val target = File(temporaryFolder.root, "no-close.txt")
+        val client = DownloadClient()
+            .usingUrl(server.url("/file").toString())
+            .usingOutputFile(target)
+
+        val handle = client.start()
+
+        assertEquals(target, handle.await())
+        assertEquals("hello", target.readText())
+        assertEquals(DownloadStatus.Completed(target), handle.status.value)
     }
 
     @Test
@@ -105,7 +153,7 @@ class DownloadClientContractTest {
             val getRequest = server.takeRequest()
             assertEquals("GET", getRequest.method)
             assertEquals("bytes=3-", getRequest.getHeader("Range"))
-            assertEquals(DownloadState.Completed, client.state)
+            assertEquals(DownloadStatus.Completed(target), listener.status)
         } finally {
             client.close()
         }
@@ -126,7 +174,7 @@ class DownloadClientContractTest {
                 .join()
 
             assertEquals("old", target.readText())
-            assertEquals(DownloadState.Failed, client.state)
+            assertTrue(listener.status is DownloadStatus.Failed)
             assertNotNull(listener.failure)
             assertTrue(listener.failure?.message.orEmpty().contains("500"))
         } finally {
@@ -178,7 +226,7 @@ class DownloadClientContractTest {
             withTimeout(5_000) { downloadJob.join() }
 
             assertTrue(downloadJob.isCancelled)
-            assertEquals(DownloadState.Canceled, client.state)
+            assertEquals(DownloadStatus.Canceled(File(temporaryFolder.root, "canceled.bin.part")), listener.status)
             assertEquals(File(temporaryFolder.root, "canceled.bin.part"), listener.canceledPartFile)
         } finally {
             parentJob.cancel()
@@ -212,7 +260,7 @@ class DownloadClientContractTest {
                 .start()
 
             assertTrue(job.isCancelled)
-            assertEquals(DownloadState.Canceled, client.state)
+            assertEquals(DownloadStatus.Canceled(File(temporaryFolder.root, "never-started.bin.part")), listener.status)
             assertNull(listener.startedFile)
             assertEquals(File(temporaryFolder.root, "never-started.bin.part"), listener.canceledPartFile)
             assertEquals(0, server.requestCount)
@@ -242,6 +290,8 @@ class DownloadClientContractTest {
         var canceledPartFile: File? = null
         var remoteInfo: no.iktdev.networking.download.core.RemoteFileInformationData? = null
         var failure: Throwable? = null
+        var status: DownloadStatus? = null
+        val statusUpdates = mutableListOf<DownloadStatus>()
         val firstProgress = CountDownLatch(1)
         val progress = mutableListOf<Triple<Long, Long, Int?>>()
 
@@ -268,6 +318,11 @@ class DownloadClientContractTest {
 
         override fun onFailed(targetFile: File, error: Throwable) {
             failure = error
+        }
+
+        override fun onStatusChanged(status: DownloadStatus) {
+            this.status = status
+            statusUpdates += status
         }
     }
 }
