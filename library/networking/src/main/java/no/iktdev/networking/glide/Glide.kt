@@ -58,6 +58,15 @@ class Glide private constructor() {
             global.currentGlideUrl(pathOrUrl)
 
         fun create(): Glide = Glide()
+
+        /**
+         * Exposes Android Glide's RequestManager when needed.
+         */
+        fun with(context: Context) =
+            AndroidGlide.with(context)
+
+        fun with(imageView: ImageView) =
+            AndroidGlide.with(imageView)
     }
 
     @Volatile
@@ -129,6 +138,10 @@ class Glide private constructor() {
         pathOrUrl: String
     ): RequestBuilder<Drawable> =
         loadWith(context, pathOrUrl)
+
+    fun clear(imageView: ImageView) {
+        AndroidGlide.with(imageView).clear(imageView)
+    }
 
     private fun loadInto(
         imageView: ImageView,
