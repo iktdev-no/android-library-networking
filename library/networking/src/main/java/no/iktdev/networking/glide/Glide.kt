@@ -7,7 +7,15 @@ import android.widget.ImageView
 import com.bumptech.glide.RequestBuilder
 import com.bumptech.glide.load.model.GlideUrl
 import com.bumptech.glide.load.model.LazyHeaders
+import com.bumptech.glide.integration.okhttp3.OkHttpUrlLoader
 import com.bumptech.glide.Glide as AndroidGlide
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import no.iktdev.networking.security.TlsConfig
+import java.io.InputStream
+import java.util.Collections
+import java.util.WeakHashMap
 import java.net.URL
 
 /**
@@ -153,8 +161,11 @@ class Glide private constructor() {
     private fun loadWith(
         context: Context,
         pathOrUrl: String
-    ): RequestBuilder<Drawable> =
-        AndroidGlide.with(context).load(createRequest(pathOrUrl))
+    ): RequestBuilder<Drawable> {
+        val glide = AndroidGlide.get(context)
+        TlsRoutingCallFactory.register(glide)
+        return AndroidGlide.with(context).load(currentGlideUrl(pathOrUrl))
+    }
 
     internal fun currentConfig(): GlideConfig {
         val dynamic = configProvider?.invoke()
@@ -194,6 +205,10 @@ class Glide private constructor() {
             request.headers.forEach { (name, value) ->
                 addHeader(name, value)
             }
+            addHeader(TLS_MODE_HEADER, request.tlsMode.name)
+            request.pinnedPublicKeySha256?.let {
+                addHeader(TLS_PIN_HEADER, it)
+            }
         }.build()
 
         return GlideUrl(request.url, headers)
@@ -221,6 +236,59 @@ class Glide private constructor() {
             if (base.endsWith("/")) base else "$base/"
 
         return URL(URL(normalizedBase), pathOrUrl).toString()
+    }
+}
+
+private const val TLS_MODE_HEADER = "X-Networking-Glide-TLS-Mode"
+private const val TLS_PIN_HEADER = "X-Networking-Glide-TLS-Pin"
+
+/** Routes only this library's configured GlideUrl requests through their TLS policy. */
+private object TlsRoutingCallFactory : Call.Factory {
+    private val defaultClient = OkHttpClient()
+    private val clients = mutableMapOf<Pair<String, String?>, OkHttpClient>()
+    private val registeredGlideInstances =
+        Collections.newSetFromMap(WeakHashMap<AndroidGlide, Boolean>())
+
+    @Synchronized
+    fun register(glide: AndroidGlide) {
+        if (!registeredGlideInstances.add(glide)) return
+        glide.registry.replace(
+            GlideUrl::class.java,
+            InputStream::class.java,
+            OkHttpUrlLoader.Factory(this)
+        )
+    }
+
+    @Synchronized
+    override fun newCall(request: Request): Call {
+        val mode = request.header(TLS_MODE_HEADER)
+        val pin = request.header(TLS_PIN_HEADER)
+        val cleanRequest = request.newBuilder()
+            .removeHeader(TLS_MODE_HEADER)
+            .removeHeader(TLS_PIN_HEADER)
+            .build()
+        val client = when (mode) {
+            GlideTlsMode.AnyTrust.name -> clientFor(mode, null) {
+                TlsConfig.insecure()
+            }
+            GlideTlsMode.PinnedPublicKey.name -> clientFor(mode, pin) {
+                TlsConfig.pinned(requireNotNull(pin) { "A certificate pin is required" })
+            }
+            else -> defaultClient
+        }
+        return client.newCall(cleanRequest)
+    }
+
+    private fun clientFor(
+        mode: String,
+        pin: String?,
+        tlsConfig: () -> TlsConfig,
+    ): OkHttpClient = clients.getOrPut(mode to pin) {
+        val tls = tlsConfig()
+        OkHttpClient.Builder()
+            .sslSocketFactory(tls.socketFactory, tls.trustManager)
+            .hostnameVerifier(tls.hostnameVerifier ?: javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier())
+            .build()
     }
 }
 
