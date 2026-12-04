@@ -1,8 +1,8 @@
 package no.iktdev.networking.rest
 
 import android.annotation.SuppressLint
-import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import java.lang.reflect.Type
 import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,6 +27,16 @@ import javax.net.ssl.X509TrustManager
  * inside the client are thrown as [NetworkingException] subclasses.
  */
 open class DefaultClient(): BasicClient() {
+    private var jsonCodec: JsonCodec = GsonJsonCodec
+
+    /** Selects the JSON codec for request and response bodies on this client. */
+    fun withJsonCodec(codec: JsonCodec) = apply {
+        jsonCodec = codec
+    }
+
+    @PublishedApi
+    internal fun <T> deserializeJson(json: String, type: Type): T? =
+        jsonCodec.deserialize(json, type)
 
 
     /** Sets the base URL used to create requests. */
@@ -140,7 +150,7 @@ open class DefaultClient(): BasicClient() {
     fun preparePayload(data: Any?): String {
         return when (data) {
             is String, Int, Long, Float, Boolean, Char -> data.toString()
-            else -> Gson().toJson(data)
+            else -> jsonCodec.serialize(data)
         }
     }
 
@@ -353,7 +363,7 @@ open class DefaultClient(): BasicClient() {
                 Boolean::class -> content.toBooleanStrictOrNull() as T?
                 else -> {
                     val type = object : TypeToken<T>() {}.type
-                    Gson().fromJson<T>(content, type)
+                    deserializeJson<T>(content, type)
                 }
             }
             HttpResponse(status, result, null, this@DefaultClient.url)

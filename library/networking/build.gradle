@@ -68,6 +68,16 @@ afterEvaluate {
                 version '1.0-rc3'
 
                 artifact(bundleReleaseAar)
+                // The AAR is published directly, so Gradle cannot infer its runtime dependencies.
+                pom.withXml {
+                    def dependenciesNode = asNode().appendNode('dependencies')
+                    dependenciesNode.appendNode('dependency').with {
+                        appendNode('groupId', 'com.google.code.gson')
+                        appendNode('artifactId', 'gson')
+                        appendNode('version', '2.9.0')
+                        appendNode('scope', 'runtime')
+                    }
+                }
             }
         }
         repositories {
