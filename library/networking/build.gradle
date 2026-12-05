@@ -42,6 +42,9 @@ dependencies {
     def glide_version = "4.13.0"
     implementation "com.github.bumptech.glide:glide:$glide_version"
     implementation "com.github.bumptech.glide:okhttp3-integration:$glide_version"
+    // The custom Glide model loader uses OkHttp directly. Pin a compatible
+    // version instead of relying on okhttp3-integration's older transitive one.
+    implementation 'com.squareup.okhttp3:okhttp:4.11.0'
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.1")
     implementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'
 
@@ -65,7 +68,7 @@ afterEvaluate {
             release(MavenPublication) {
                 groupId "no.iktdev.android"
                 artifactId "networking"
-                version '1.0-rc3'
+                version '1.1-rc7'
 
                 artifact(bundleReleaseAar)
                 // The AAR is published directly, so Gradle cannot infer its runtime dependencies.
@@ -75,7 +78,19 @@ afterEvaluate {
                         appendNode('groupId', 'com.google.code.gson')
                         appendNode('artifactId', 'gson')
                         appendNode('version', '2.9.0')
-                        appendNode('scope', 'runtime')
+                        appendNode('scope', 'compile')
+                    }
+                    [
+                        ['com.github.bumptech.glide', 'glide', '4.13.0'],
+                        ['com.github.bumptech.glide', 'okhttp3-integration', '4.13.0'],
+                        ['com.squareup.okhttp3', 'okhttp', '4.11.0'],
+                    ].each { group, artifact, version ->
+                        dependenciesNode.appendNode('dependency').with {
+                            appendNode('groupId', group)
+                            appendNode('artifactId', artifact)
+                            appendNode('version', version)
+                            appendNode('scope', 'compile')
+                        }
                     }
                 }
             }
