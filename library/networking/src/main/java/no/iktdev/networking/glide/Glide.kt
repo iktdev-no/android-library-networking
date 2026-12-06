@@ -2,12 +2,14 @@ package no.iktdev.networking.glide
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.widget.ImageView
 import com.bumptech.glide.RequestBuilder
 import com.bumptech.glide.load.model.GlideUrl
 import com.bumptech.glide.load.model.LazyHeaders
 import com.bumptech.glide.Glide as AndroidGlide
 import java.net.URL
+import androidx.core.net.toUri
 
 /**
  * Small Glide facade for server images. Configure a base URL, bearer token and
@@ -18,6 +20,7 @@ class Glide private constructor() {
 
     companion object {
         private val global = Glide()
+        private val LOCAL_URI_SCHEMES = setOf("file", "content", "android.resource")
 
         /** Configure the process-wide instance with a server base URL. */
         fun usingUrl(url: String): Glide = global.usingBaseUrl(url)
@@ -128,7 +131,12 @@ class Glide private constructor() {
     fun clear(imageView: ImageView) = clearRequest(imageView)
 
     private fun loadInto(imageView: ImageView, pathOrUrl: String) {
-        loadWith(imageView.context, pathOrUrl).into(imageView)
+        val uri = pathOrUrl.toUri()
+        if (uri.scheme in LOCAL_URI_SCHEMES) {
+            AndroidGlide.with(imageView).load(uri).into(imageView)
+        } else {
+            loadWith(imageView.context, pathOrUrl).into(imageView)
+        }
     }
 
     private fun clearRequest(imageView: ImageView) {

@@ -154,6 +154,15 @@ open class DefaultClient(): BasicClient() {
         }
     }
 
+    @PublishedApi
+    internal fun requestInfo(connection: HttpURLConnection) = HttpRequestInfo(
+        baseUrl = url,
+        path = paths.joinToString("/"),
+        url = connection.url.toExternalForm(),
+        tls = trust.name,
+        jwt = bearerToken
+    )
+
     /** Writes a request body using UTF-8. */
     @Throws(IOException::class)
     fun sendPayload(connection: HttpURLConnection, payload: String?) {
@@ -204,7 +213,9 @@ open class DefaultClient(): BasicClient() {
                     )
                 }
             }
-            connection.read()
+            // Read the URL from the connection that will be executed, after all path and
+            // query resolution has been applied by the URL builder.
+            connection.read(requestInfo(connection))
         } catch (e: CancellationException) {
             throw e
         } catch (e: NetworkingException) {
@@ -316,7 +327,7 @@ open class DefaultClient(): BasicClient() {
      * @throws ReadObjectException if the successful body cannot be decoded as [T].
      */
     @Throws(HttpConnectionException::class, ReadObjectException::class)
-    inline fun <reified T> HttpURLConnection.read(): HttpResponse<T> {
+    inline fun <reified T> HttpURLConnection.read(requestInfo: HttpRequestInfo): HttpResponse<T> {
         val status = try {
             responseCode
         } catch (e: Exception) {
@@ -345,12 +356,12 @@ open class DefaultClient(): BasicClient() {
 
         // Preserve real HTTP error codes and bodies so API layers can handle them.
         if (!successful) {
-            return HttpResponse(status, null, content.ifBlank { null }, this@DefaultClient.url)
+            return HttpResponse(status, null, content.ifBlank { null }, requestInfo)
         }
 
         // Empty successful responses (for example 204 No Content) have no model to decode.
         if (content.isBlank()) {
-            return HttpResponse(status, null, null, this@DefaultClient.url)
+            return HttpResponse(status, null, null, requestInfo)
         }
 
         return try {
@@ -366,7 +377,7 @@ open class DefaultClient(): BasicClient() {
                     deserializeJson<T>(content, type)
                 }
             }
-            HttpResponse(status, result, null, this@DefaultClient.url)
+            HttpResponse(status, result, null, requestInfo)
         } catch (e: Exception) {
             val className = try {
                 T::class.java.simpleName ?: T::class.simpleName ?: "[Unable to get name]"
@@ -387,11 +398,22 @@ open class DefaultClient(): BasicClient() {
      * Result of an HTTP request. [status] is the server's HTTP status; client failures are thrown
      * as [NetworkingException] subclasses rather than represented as negative status values.
      */
+    data class HttpRequestInfo(
+        val baseUrl: String?,
+        val path: String,
+        /** Exact URL taken from the configured HTTP connection. */
+        val url: String,
+        /** Configured TLS trust mode. */
+        val tls: String,
+        /** Configured bearer JWT, if present. */
+        val jwt: String?
+    )
+
     data class HttpResponse<T>(
         val status: Int,
         val result: T?,
         val error: String? = null,
-        val request: String?
+        val request: HttpRequestInfo?
     )
 
 }
