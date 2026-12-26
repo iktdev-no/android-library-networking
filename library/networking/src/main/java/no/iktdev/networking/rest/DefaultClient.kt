@@ -18,7 +18,7 @@ import java.util.concurrent.CancellationException
  * Coroutine-based HTTP client. HTTP error statuses are returned in [HttpResponse.status]; failures
  * inside the client are thrown as [NetworkingException] subclasses.
  */
-open class DefaultClient(@PublishedApi internal val listener: Listener? = null): BasicClient() {
+open class DefaultClient(@PublishedApi internal val networkListener: Listener? = null): BasicClient() {
     private var jsonCodec: JsonCodec = GsonJsonCodec
 
     /** Selects the JSON codec for request and response bodies on this client. */
@@ -421,7 +421,7 @@ open class DefaultClient(@PublishedApi internal val listener: Listener? = null):
 
     fun Throwable.notifyOnUnavailability() {
         if (isNetworkUnavailable()) {
-            listener?.onNetworkFailure(this)
+            networkListener?.onNetworkFailure(this)
         }
     }
 
