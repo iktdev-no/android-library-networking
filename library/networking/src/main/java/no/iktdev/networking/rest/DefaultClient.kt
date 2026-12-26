@@ -1,32 +1,24 @@
 package no.iktdev.networking.rest
 
-import android.annotation.SuppressLint
 import com.google.gson.reflect.TypeToken
-import java.lang.reflect.Type
-import java.util.concurrent.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import no.iktdev.networking.UrlBuilder
 import java.io.IOException
+import java.lang.reflect.Type
+import java.net.ConnectException
 import java.net.HttpURLConnection
-import java.net.MalformedURLException
-import java.net.URL
-import java.net.URLEncoder
-import java.security.KeyStore
-import java.security.SecureRandom
-import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
+import java.net.NoRouteToHostException
+import java.net.PortUnreachableException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.CancellationException
 
 /**
  * Coroutine-based HTTP client. HTTP error statuses are returned in [HttpResponse.status]; failures
  * inside the client are thrown as [NetworkingException] subclasses.
  */
-open class DefaultClient(): BasicClient() {
+open class DefaultClient(@PublishedApi internal val listener: Listener? = null): BasicClient() {
     private var jsonCodec: JsonCodec = GsonJsonCodec
 
     /** Selects the JSON codec for request and response bodies on this client. */
@@ -88,10 +80,11 @@ open class DefaultClient(): BasicClient() {
     @Throws(IOException::class)
     fun openStream(headers: Map<String, String> = emptyMap()): HttpURLConnection {
 
-        val connection = asConnection()
+        var connection: HttpURLConnection? = null
         contentType = null
 
         try {
+            connection = asConnection()
             connection.requestMethod = HttpMethods.GET.name
             headers.forEach { (name, value) ->
                 connection.setRequestProperty(name, value)
@@ -99,8 +92,12 @@ open class DefaultClient(): BasicClient() {
 
             connection.connect()
             return connection
+        } catch (e: CancellationException) {
+            connection?.disconnect()
+            throw e
         } catch (e: Exception) {
-            connection.disconnect()
+            e.notifyOnUnavailability()
+            connection?.disconnect()
             throw e
         }
     }
@@ -131,6 +128,9 @@ open class DefaultClient(): BasicClient() {
             connection.doOutput = doOutput
             connection.tryConnect()
             return connection
+        } catch (e: CancellationException) {
+            connection.disconnect()
+            throw e
         } catch (e: NetworkingException) {
             // This method did not successfully hand the connection to its caller.
             connection.disconnect()
@@ -195,8 +195,9 @@ open class DefaultClient(): BasicClient() {
         method: HttpMethods,
         data: Any? = null
     ): HttpResponse<T> = withContext(Dispatchers.IO) {
-        val connection = prepareConnection(method, doOutput = data != null)
+        var connection: HttpURLConnection? = null
         try {
+            connection = prepareConnection(method, doOutput = data != null)
             if (data != null && method in listOf(HttpMethods.POST, HttpMethods.DELETE, HttpMethods.PUT, HttpMethods.PATCH)) {
                 val payload = try {
                     preparePayload(data)
@@ -219,9 +220,11 @@ open class DefaultClient(): BasicClient() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: NetworkingException) {
+            e.notifyOnUnavailability()
             exceptionHandler?.invoke(e)
             throw e
         } catch (e: Exception) {
+            e.notifyOnUnavailability()
             exceptionHandler?.invoke(e)
             val requestUrl = runCatching { getUrl().toString() }.getOrNull() ?: "Not set"
             throw HttpConnectionException(
@@ -230,7 +233,7 @@ open class DefaultClient(): BasicClient() {
                 cause = e
             )
         } finally {
-            connection.disconnect()
+            connection?.disconnect()
         }
     }
 
@@ -416,4 +419,33 @@ open class DefaultClient(): BasicClient() {
         val request: HttpRequestInfo?
     )
 
+    fun Throwable.notifyOnUnavailability() {
+        if (isNetworkUnavailable()) {
+            listener?.onNetworkFailure(this)
+        }
+    }
+
+    fun Throwable.isNetworkUnavailable(): Boolean {
+        var current: Throwable? = this
+
+        while (current != null) {
+            when (current) {
+                is UnknownHostException,       // DNS-oppslag feilet
+                is ConnectException,           // Connection refused
+                is NoRouteToHostException,     // Ingen nettverksrute
+                is SocketTimeoutException,     // Timeout
+                is PortUnreachableException,
+                is SocketException            // Socket-/nettverksfeil
+                 -> return true
+            }
+
+            current = current.cause
+        }
+
+        return false
+    }
+
+    interface Listener {
+        fun onNetworkFailure(t: Throwable)
+    }
 }
