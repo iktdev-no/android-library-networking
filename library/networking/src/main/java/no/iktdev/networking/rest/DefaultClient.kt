@@ -261,7 +261,7 @@ open class DefaultClient(@PublishedApi internal val networkListener: Listener? =
      * @throws CancellationException if the coroutine is cancelled.
      */
     @Throws(HttpConnectionConstructionException::class, HttpConnectionException::class, RequestSerializationException::class, RequestWriteException::class, ReadObjectException::class, CancellationException::class)
-    suspend inline fun <reified T> post(data: Any): HttpResponse<T> = executeRequest(HttpMethods.POST, data)
+    suspend inline fun <reified T> post(data: Any? = null): HttpResponse<T> = executeRequest(HttpMethods.POST, data)
 
     /**
      * Sends a PUT request with [data] as its body.
@@ -274,7 +274,7 @@ open class DefaultClient(@PublishedApi internal val networkListener: Listener? =
      * @throws CancellationException if the coroutine is cancelled.
      */
     @Throws(HttpConnectionConstructionException::class, HttpConnectionException::class, RequestSerializationException::class, RequestWriteException::class, ReadObjectException::class, CancellationException::class)
-    suspend inline fun <reified T> put(data: Any): HttpResponse<T> = executeRequest(HttpMethods.PUT, data)
+    suspend inline fun <reified T> put(data: Any? = null): HttpResponse<T> = executeRequest(HttpMethods.PUT, data)
 
     /**
      * Sends a PATCH request with [data] as its body.
@@ -287,7 +287,7 @@ open class DefaultClient(@PublishedApi internal val networkListener: Listener? =
      * @throws CancellationException if the coroutine is cancelled.
      */
     @Throws(HttpConnectionConstructionException::class, HttpConnectionException::class, RequestSerializationException::class, RequestWriteException::class, ReadObjectException::class, CancellationException::class)
-    suspend inline fun <reified T> patch(data: Any): HttpResponse<T> = executeRequest(HttpMethods.PATCH, data)
+    suspend inline fun <reified T> patch(data: Any? = null): HttpResponse<T> = executeRequest(HttpMethods.PATCH, data)
 
     /**
      * Sends a DELETE request, optionally with [data] as its body.
