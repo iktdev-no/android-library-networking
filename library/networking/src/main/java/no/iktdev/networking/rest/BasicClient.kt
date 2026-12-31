@@ -1,13 +1,16 @@
 package no.iktdev.networking.rest
 
+import android.util.Base64
 import no.iktdev.networking.UrlBuilder
+import no.iktdev.networking.models.PeerCertificateInfo
 import no.iktdev.networking.security.TlsConfig
-import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.URL
 import java.net.URLEncoder
-import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.X509Certificate
+import java.time.Instant
 import javax.net.ssl.HttpsURLConnection
 
 abstract class BasicClient {
@@ -155,6 +158,61 @@ abstract class BasicClient {
     }
 
 
+    /**
+     * Inspects the TLS certificate presented by the server.
+     *
+     * Uses an insecure TLS configuration exclusively for certificate inspection.
+     * No HTTP authentication headers are sent.
+     *
+     * @throws IllegalArgumentException if the URL is not HTTPS.
+     */
+    open fun inspectCertificate(): PeerCertificateInfo {
+        val requestUrl = getUrl()
+
+        require(requestUrl.protocol.equals("https", ignoreCase = true)) {
+            "Certificate inspection requires HTTPS"
+        }
+
+        val connection = requestUrl.openConnection() as HttpsURLConnection
+
+        try {
+            val tls = TlsConfig.insecure()
+
+            connection.sslSocketFactory = tls.socketFactory
+
+            tls.hostnameVerifier?.let {
+                connection.hostnameVerifier = it
+            }
+
+            connection.connectTimeout = timeout
+            connection.readTimeout = timeout
+            connection.useCaches = false
+            connection.instanceFollowRedirects = false
+
+            connection.connect()
+
+            val certificate = connection.serverCertificates
+                .firstOrNull() as? X509Certificate
+                ?: error("Server did not provide an X509 certificate")
+
+            val fingerprint = MessageDigest
+                .getInstance("SHA-256")
+                .digest(certificate.publicKey.encoded)
+                .let {
+                    Base64.encodeToString(it, Base64.NO_WRAP)
+                }
+
+            return PeerCertificateInfo(
+                sha256PublicKey = fingerprint,
+                subject = certificate.subjectX500Principal.name,
+                issuer = certificate.issuerX500Principal.name,
+                validFrom = certificate.notBefore.time,
+                validUntil = certificate.notAfter.time
+            )
+        } finally {
+            connection.disconnect()
+        }
+    }
 
     enum class Trust {
         AnyTrust,
