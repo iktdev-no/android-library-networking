@@ -92,9 +92,7 @@ class TlsConfig private constructor(
                     }
 
                     if (!matches) {
-                        throw CertificateException(
-                            "Server certificate public key does not match the approved pin"
-                        )
+                        throw CertificatePinMismatchException()
                     }
 
                     // A matching pin is the trust decision. Check certificate
